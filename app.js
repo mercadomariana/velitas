@@ -30,7 +30,13 @@ const state = {
 };
 
 // Los 5 stickers: reemplaza estos archivos por tus ilustraciones (mismo nombre)
-const STICKER_SRC = [1, 2, 3, 4, 5].map(n => `assets/stickers/sticker-${n}.png`);
+const STICKER_SRC = [
+  'assets/stickers/flor.png',
+  'assets/stickers/estrella.png',
+  'assets/stickers/campana.png',
+  'assets/stickers/planta.png',
+  'assets/stickers/corazon.png'
+];
 const stickerImgs = STICKER_SRC.map(src => {
   const im = new Image();
   im.onload = () => renderAllCandles();
