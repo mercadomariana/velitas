@@ -30,13 +30,7 @@ const state = {
 };
 
 // Los 5 stickers: reemplaza estos archivos por tus ilustraciones (mismo nombre)
-const STICKER_SRC = [
-  'assets/stickers/flor.png',
-  'assets/stickers/estrella.png',
-  'assets/stickers/campana.png',
-  'assets/stickers/planta.png',
-  'assets/stickers/corazon.png'
-];
+const STICKER_SRC = [1, 2, 3, 4, 5].map(n => `assets/stickers/sticker-${n}.png`);
 const stickerImgs = STICKER_SRC.map(src => {
   const im = new Image();
   im.onload = () => renderAllCandles();
@@ -583,35 +577,49 @@ function pushPoints(out, pts, maxX, maxY) {
   });
 }
 
-function packCard() {
-  const out = [2]; // versión del formato
+const SIZES = [5, 11, 18];
+const GRID = 2; // los puntos se guardan en una cuadrícula de 2 px: el crayón es grueso y no se nota
 
+function pushPointsGrid(out, pts, maxX, maxY) {
+  const q = pts.map(([x, y]) => [Math.max(0, Math.min(maxX, Math.round(x / GRID))), Math.max(0, Math.min(maxY, Math.round(y / GRID)))]);
+  // quita puntos repetidos tras la cuadrícula
+  const u = q.filter((p, i) => i === 0 || p[0] !== q[i - 1][0] || p[1] !== q[i - 1][1]);
+  pushVarint(out, u.length);
+  let px = 0, py = 0;
+  u.forEach(([x, y], i) => {
+    if (i === 0) { pushVarint(out, x); pushVarint(out, y); }
+    else { pushZigzag(out, x - px); pushZigzag(out, y - py); }
+    px = x; py = y;
+  });
+}
+
+function packCard() {
   const strokes = state.strokes.filter(s => s.p.length);
+  const text = state.dedication.trim();
+  const hasText = text !== '' && text !== DEFAULT_TEXT;
+  const to = state.to.trim(), from = state.from.trim();
+  const sig = state.signature.filter(p => p.length);
+  const st = state.sticker;
+
+  // Primer byte: 32 + banderas (qué partes trae la carta). Las versiones viejas empiezan en 1 o 2.
+  const flags = (hasText ? 1 : 0) | (to ? 2 : 0) | (from ? 4 : 0) | (sig.length ? 8 : 0) | (st ? 16 : 0);
+  const out = [32 + flags];
+
   pushVarint(out, strokes.length);
   strokes.forEach(s => {
-    out.push(s.c, s.s);
-    // el crayón más grueso tolera más simplificación sin que se note
-    pushPoints(out, simplifyPoints(s.p, Math.max(1.3, s.s * 0.14)), LOGICAL_W, LOGICAL_H);
+    const si = Math.max(0, SIZES.indexOf(s.s));
+    out.push(s.c === 255 ? 27 + si : Math.max(0, s.c) * 3 + si); // color y grosor en un solo byte
+    pushPointsGrid(out, simplifyPoints(s.p, Math.max(2.4, s.s * 0.25)), Math.round(LOGICAL_W / GRID), Math.round(LOGICAL_H / GRID));
   });
 
-  pushString(out, state.dedication.trim() || DEFAULT_TEXT);
-  pushString(out, state.to.trim());
-  pushString(out, state.from.trim());
-
-  const sig = state.signature.filter(p => p.length);
-  pushVarint(out, sig.length);
-  sig.forEach(p => pushPoints(out, simplifyPoints(p, 1.1), SIG_W, SIG_H));
-
-  const st = state.sticker;
-  if (st) {
-    out.push(1);
-    pushVarint(out, st.i);
-    pushVarint(out, Math.round(st.x));
-    pushVarint(out, Math.round(st.y));
-    pushVarint(out, Math.round(st.s));
-  } else {
-    out.push(0);
+  if (hasText) pushString(out, text);
+  if (to) pushString(out, to);
+  if (from) pushString(out, from);
+  if (sig.length) {
+    pushVarint(out, sig.length);
+    sig.forEach(p => pushPointsGrid(out, simplifyPoints(p, 2.0), Math.round(SIG_W / GRID), Math.round(SIG_H / GRID)));
   }
+  if (st) { out.push(st.i); pushVarint(out, Math.round(st.x / GRID)); pushVarint(out, Math.round(st.y / GRID)); pushVarint(out, Math.round(st.s / GRID)); }
   return new Uint8Array(out);
 }
 
@@ -620,53 +628,136 @@ function unpackCard(bytes) {
   const readVarint = () => { let n = 0, sh = 0, b; do { b = bytes[pos++]; n |= (b & 127) << sh; sh += 7; } while (b & 128); return n >>> 0; };
   const readZigzag = () => { const v = readVarint(); return (v & 1) ? -((v + 1) / 2) : v / 2; };
   const readString = () => { const l = readVarint(); const s = new TextDecoder().decode(bytes.subarray(pos, pos + l)); pos += l; return s; };
-  const readPoints = () => {
+  const readPoints = (k) => {
     const len = readVarint(); const p = []; let x = 0, y = 0;
-    for (let k = 0; k < len; k++) {
-      if (k === 0) { x = readVarint(); y = readVarint(); }
+    for (let i = 0; i < len; i++) {
+      if (i === 0) { x = readVarint(); y = readVarint(); }
       else { x += readZigzag(); y += readZigzag(); }
-      p.push([x, y]);
+      p.push([x * k, y * k]);
     }
     return p;
   };
 
-  const version = bytes[pos++];
-  if (version !== 1 && version !== 2) throw new Error('formato desconocido');
+  const first = bytes[pos++];
+  const card = { strokes: [], text: DEFAULT_TEXT, to: '', from: '', signature: [], sticker: null };
 
-  const strokes = [];
+  if (first >= 32) { // formato actual
+    const flags = first - 32;
+    const n = readVarint();
+    for (let i = 0; i < n; i++) {
+      const b = bytes[pos++];
+      const eraser = b >= 27;
+      const c = eraser ? 255 : Math.floor(b / 3);
+      const s = SIZES[(eraser ? b - 27 : b % 3)];
+      card.strokes.push({ c, s, p: readPoints(GRID) });
+    }
+    if (flags & 1) card.text = readString();
+    if (flags & 2) card.to = readString();
+    if (flags & 4) card.from = readString();
+    if (flags & 8) { const ns = readVarint(); for (let i = 0; i < ns; i++) card.signature.push(readPoints(GRID)); }
+    if (flags & 16) card.sticker = { i: bytes[pos++], x: readVarint() * GRID, y: readVarint() * GRID, s: readVarint() * GRID };
+    return card;
+  }
+
+  // Formatos anteriores (1 y 2): siguen abriendo
+  if (first !== 1 && first !== 2) throw new Error('formato desconocido');
   const n = readVarint();
   for (let i = 0; i < n; i++) {
     const c = bytes[pos++], s = bytes[pos++];
-    strokes.push({ c, s, p: readPoints() });
+    card.strokes.push({ c, s, p: readPoints(1) });
   }
-  const card = { strokes, text: readString(), to: '', from: '', signature: [], sticker: null };
-
-  if (version === 2) {
+  card.text = readString();
+  if (first === 2) {
     card.to = readString();
     card.from = readString();
     const ns = readVarint();
-    for (let i = 0; i < ns; i++) card.signature.push(readPoints());
-    if (bytes[pos++] === 1) {
-      card.sticker = { i: readVarint(), x: readVarint(), y: readVarint(), s: readVarint() };
-    }
+    for (let i = 0; i < ns; i++) card.signature.push(readPoints(1));
+    if (bytes[pos++] === 1) card.sticker = { i: readVarint(), x: readVarint(), y: readVarint(), s: readVarint() };
   }
   return card;
 }
 
+// Diccionario de español: ayuda a comprimir dedicatorias cortas (no cambiar: los enlaces ya enviados lo usan)
+const DICT = new TextEncoder().encode(
+  'que esta luz ilumine todos tus deseos en este Día de las Velitas Para mi abuela abuelo mamá papá hermano hermana tío tía primo prima amigo amiga ' +
+  'con mucho cariño gracias por todo te quiero te extraño te amo amor familia siempre en mi corazón aunque estemos lejos desde Colombia felices fiestas ' +
+  'feliz Navidad paz salud alegría esperanza unidos bendiciones que Dios te bendiga cuídate muy pronto nos vemos abrazo fuerte un beso grande ' +
+  'pienso en ti hoy y todos los días por la familia por los que ya no están por los que están lejos que el año nuevo traiga cosas buenas ' +
+  'gracias por cuidarme por enseñarme por estar ahí mi vida mi niña mi niño mi amor con todo mi amor los extraño mucho te mando esta velita'
+);
+
+/* ---------- Enlaces cortos con tu propio servidor ----------
+   Pon aquí la dirección de tu API (ver carpeta backend). Ejemplo:
+   url: 'https://marianamv.com/velitas-api/api.php'
+   Si queda vacío, el enlace lleva todo el dibujo dentro (largo, pero funciona sin servidor). */
+const CLOUD = {
+  url: ''
+};
+
+const cloudOn = () => !!CLOUD.url;
+
+async function saveCard(payload) {
+  try {
+    const res = await fetch(CLOUD.url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ d: payload })
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data.id || null;
+  } catch (_) { return null; }
+}
+
+async function loadCard(id) {
+  const res = await fetch(`${CLOUD.url}${CLOUD.url.includes('?') ? '&' : '?'}id=${encodeURIComponent(id)}`);
+  if (!res.ok) throw new Error('carta no encontrada');
+  const data = await res.json();
+  if (!data.d) throw new Error('carta vacía');
+  return data.d;
+}
+
+let lastShare = { payload: '', url: '' };
+
 async function buildShareUrl() {
-  let bytes = packCard();
-  let prefix = 'c'; // c = comprimido, r = sin comprimir
+  const raw = packCard();
+  // Se prueba sin comprimir ('r') y comprimido con diccionario ('d'); se usa lo más corto
+  let best = { prefix: 'r', text: toB64Url(raw) };
   if (window.fflateLite) {
-    bytes = window.fflateLite.deflateSync(bytes, { level: 9 });
-  } else if (typeof CompressionStream !== 'undefined') {
-    bytes = await streamBytes(bytes, new CompressionStream('deflate-raw'));
-  } else {
-    prefix = 'r';
+    const z = toB64Url(window.fflateLite.deflateSync(raw, { level: 9, dictionary: DICT }));
+    if (z.length < best.text.length) best = { prefix: 'd', text: z };
   }
+  const payload = best.prefix + best.text;
+  if (payload === lastShare.payload) return lastShare.url; // la misma carta no se guarda dos veces
+
   const url = new URL(window.location.href.split('?')[0].split('#')[0]);
   url.search = '';
   url.hash = '';
-  return url.toString() + '?' + prefix + '=' + toB64Url(bytes);
+  let link;
+  const id = cloudOn() ? await saveCard(payload) : null;
+  if (id) link = url.toString() + '?k=' + id;                     // enlace corto con servidor
+  else link = url.toString() + '?' + best.prefix + '=' + best.text; // enlace con todo dentro
+
+  lastShare = { payload, url: link };
+  return link;
+}
+
+// Curva suave (Catmull-Rom) que pasa por los pocos puntos guardados, para que el trazo se vea natural
+function smoothPath(p) {
+  if (p.length < 3) return p;
+  const out = [p[0]];
+  for (let i = 0; i < p.length - 1; i++) {
+    const p0 = p[i - 1] || p[i], p1 = p[i], p2 = p[i + 1], p3 = p[i + 2] || p[i + 1];
+    const steps = Math.max(1, Math.ceil(Math.hypot(p2[0] - p1[0], p2[1] - p1[1]) / 3));
+    for (let k = 1; k <= steps; k++) {
+      const t = k / steps, t2 = t * t, t3 = t2 * t;
+      out.push([
+        0.5 * (2 * p1[0] + (-p0[0] + p2[0]) * t + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2 + (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3),
+        0.5 * (2 * p1[1] + (-p0[1] + p2[1]) * t + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2 + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3)
+      ]);
+    }
+  }
+  return out;
 }
 
 function replayStrokes(strokes) {
@@ -676,8 +767,9 @@ function replayStrokes(strokes) {
     state.eraser = s.c === 255;
     state.color = PALETTE[s.c] || PALETTE[0];
     state.size = s.s;
-    if (s.p.length === 1) drawCrayonSegment(s.p[0][0], s.p[0][1], s.p[0][0], s.p[0][1]);
-    for (let i = 1; i < s.p.length; i++) drawCrayonSegment(s.p[i - 1][0], s.p[i - 1][1], s.p[i][0], s.p[i][1]);
+    const p = smoothPath(s.p);
+    if (p.length === 1) drawCrayonSegment(p[0][0], p[0][1], p[0][0], p[0][1]);
+    for (let i = 1; i < p.length; i++) drawCrayonSegment(p[i - 1][0], p[i - 1][1], p[i][0], p[i][1]);
   });
   Object.assign(state, saved);
 }
@@ -694,14 +786,22 @@ function showSharedCard(text) {
 function checkIncomingSharedCard() {
   const params = new URLSearchParams(window.location.search);
 
-  // Enlace nuevo (corto)
-  const packed = params.get('c') || params.get('r');
-  if (packed) {
-    const compressed = params.has('c');
+  // Enlaces nuevos: ?k=código (guardado en la nube) o ?c= / ?r= (todo dentro del enlace)
+  const code = params.get('k');
+  const inline = ['c', 'd', 'r'].map(k => params.get(k) ? k + params.get(k) : '').find(Boolean) || '';
+  if (code || inline) {
     (async () => {
+      const sub = document.querySelector('.home-sub');
       try {
-        let bytes = fromB64Url(packed);
-        if (compressed) {
+        let payload = inline;
+        if (code) {
+          if (sub) sub.textContent = 'Abriendo tu carta…';
+          payload = await loadCard(code);
+        }
+        let bytes = fromB64Url(payload.slice(1));
+        if (payload[0] === 'd') {
+          bytes = window.fflateLite.inflateSync(bytes, { dictionary: DICT });
+        } else if (payload[0] === 'c') {
           bytes = window.fflateLite
             ? window.fflateLite.inflateSync(bytes)
             : await streamBytes(bytes, new DecompressionStream('deflate-raw'));
@@ -717,7 +817,6 @@ function checkIncomingSharedCard() {
         showSharedCard(card.text);
       } catch (err) {
         console.error('No se pudo abrir la carta:', err);
-        const sub = document.querySelector('.home-sub');
         if (sub) sub.textContent = 'No pudimos abrir esa carta. Pídele a quien te la envió que copie el enlace completo otra vez.';
       }
     })();
