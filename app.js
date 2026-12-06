@@ -24,8 +24,8 @@ const state = {
   to: '',
   from: '',
   signature: [], // trazos de la firma
-  sticker: null, // { i: número de sticker, x, y, s: tamaño } en coordenadas de la vela
-  stickerEdit: false,
+  stickers: [], // [{ i: número de sticker, x, y, s: tamaño }] en coordenadas de la vela
+  selected: -1, // sticker que se está editando (-1 = ninguno)
   stickerDrag: null
 };
 
@@ -210,6 +210,8 @@ function traceCandleBody(context) {
   context.closePath();
 }
 
+const MAX_STICKERS = 10;
+
 function stickerBox(st) {
   const img = stickerImgs[st.i];
   const r = img && img.naturalWidth ? img.naturalWidth / img.naturalHeight : 1;
@@ -219,12 +221,12 @@ function stickerBox(st) {
 }
 
 function drawSticker(ctx) {
-  const st = state.sticker;
-  if (!st) return;
-  const img = stickerImgs[st.i];
-  if (!img || !img.complete || !img.naturalWidth) return;
-  const b = stickerBox(st);
-  ctx.drawImage(img, b.x, b.y, b.w, b.h);
+  state.stickers.forEach(st => {
+    const img = stickerImgs[st.i];
+    if (!img || !img.complete || !img.naturalWidth) return;
+    const b = stickerBox(st);
+    ctx.drawImage(img, b.x, b.y, b.w, b.h);
+  });
 }
 
 function renderAllCandles() {
@@ -255,8 +257,8 @@ function renderCandle(targetCanvas) {
   drawSticker(tCtx);
   tCtx.restore();
 
-  if (state.sticker && state.stickerEdit && targetCanvas === candleCanvas) {
-    const b = stickerBox(state.sticker);
+  if (state.stickers[state.selected] && targetCanvas === candleCanvas) {
+    const b = stickerBox(state.stickers[state.selected]);
     tCtx.save();
     tCtx.setLineDash([6, 5]);
     tCtx.strokeStyle = 'rgba(200, 23, 123, 0.85)';
@@ -344,14 +346,16 @@ candleCanvas.addEventListener('pointerdown', (e) => {
   candleCanvas.setPointerCapture(e.pointerId);
   const pos = getCanvasCoords(e);
 
-  // Si se toca el sticker, se mueve en vez de dibujar
-  // El sticker solo se mueve mientras se está colocando (bandeja abierta)
-  if (state.sticker && state.stickerEdit) {
-    const b = stickerBox(state.sticker);
+  // Si se toca un sticker (el de más arriba), se abre su menú y se puede mover; si no, se dibuja
+  for (let k = state.stickers.length - 1; k >= 0; k--) {
+    const st = state.stickers[k];
+    const b = stickerBox(st);
     const pad = 6;
     if (pos.x >= b.x - pad && pos.x <= b.x + b.w + pad && pos.y >= b.y - pad && pos.y <= b.y + b.h + pad) {
-      state.stickerDrag = { dx: pos.x - state.sticker.x, dy: pos.y - state.sticker.y };
-      state.stickerEdit = true;
+      state.selected = k;
+      state.stickerDrag = { dx: pos.x - st.x, dy: pos.y - st.y };
+      toggleTray(true);
+      updateTrayUI();
       renderCandle(candleCanvas);
       return;
     }
@@ -368,8 +372,10 @@ candleCanvas.addEventListener('pointerdown', (e) => {
 candleCanvas.addEventListener('pointermove', (e) => {
   if (state.stickerDrag) {
     const pos = getCanvasCoords(e);
-    state.sticker.x = Math.max(84, Math.min(156, pos.x - state.stickerDrag.dx));
-    state.sticker.y = Math.max(105, Math.min(480, pos.y - state.stickerDrag.dy));
+    const st = state.stickers[state.selected];
+    if (!st) { state.stickerDrag = null; return; }
+    st.x = Math.max(84, Math.min(156, pos.x - state.stickerDrag.dx));
+    st.y = Math.max(105, Math.min(480, pos.y - state.stickerDrag.dy));
     renderCandle(candleCanvas);
     return;
   }
@@ -605,11 +611,11 @@ function packCard() {
   const hasText = text !== '' && text !== DEFAULT_TEXT;
   const to = state.to.trim(), from = state.from.trim();
   const sig = state.signature.filter(p => p.length);
-  const st = state.sticker;
+  const sts = state.stickers;
 
-  // Primer byte: 32 + banderas (qué partes trae la carta). Las versiones viejas empiezan en 1 o 2.
-  const flags = (hasText ? 1 : 0) | (to ? 2 : 0) | (from ? 4 : 0) | (sig.length ? 8 : 0) | (st ? 16 : 0);
-  const out = [32 + flags];
+  // Primer byte: 64 + banderas (qué partes trae la carta). Las versiones anteriores empiezan en 1, 2 o 32.
+  const flags = (hasText ? 1 : 0) | (to ? 2 : 0) | (from ? 4 : 0) | (sig.length ? 8 : 0) | (sts.length ? 16 : 0);
+  const out = [64 + flags];
 
   pushVarint(out, strokes.length);
   strokes.forEach(s => {
@@ -625,7 +631,10 @@ function packCard() {
     pushVarint(out, sig.length);
     sig.forEach(p => pushPointsGrid(out, simplifyPoints(p, 2.0), Math.round(SIG_W / GRID), Math.round(SIG_H / GRID)));
   }
-  if (st) { out.push(st.i); pushVarint(out, Math.round(st.x / GRID)); pushVarint(out, Math.round(st.y / GRID)); pushVarint(out, Math.round(st.s / GRID)); }
+  if (sts.length) {
+    pushVarint(out, sts.length);
+    sts.forEach(st => { out.push(st.i); pushVarint(out, Math.round(st.x / GRID)); pushVarint(out, Math.round(st.y / GRID)); pushVarint(out, Math.round(st.s / GRID)); });
+  }
   return new Uint8Array(out);
 }
 
@@ -645,10 +654,10 @@ function unpackCard(bytes) {
   };
 
   const first = bytes[pos++];
-  const card = { strokes: [], text: DEFAULT_TEXT, to: '', from: '', signature: [], sticker: null };
+  const card = { strokes: [], text: DEFAULT_TEXT, to: '', from: '', signature: [], stickers: [] };
 
-  if (first >= 32) { // formato actual
-    const flags = first - 32;
+  if (first >= 32) { // formato actual (64+) y el anterior de un solo sticker (32 a 63)
+    const flags = first >= 64 ? first - 64 : first - 32;
     const n = readVarint();
     for (let i = 0; i < n; i++) {
       const b = bytes[pos++];
@@ -661,7 +670,10 @@ function unpackCard(bytes) {
     if (flags & 2) card.to = readString();
     if (flags & 4) card.from = readString();
     if (flags & 8) { const ns = readVarint(); for (let i = 0; i < ns; i++) card.signature.push(readPoints(GRID)); }
-    if (flags & 16) card.sticker = { i: bytes[pos++], x: readVarint() * GRID, y: readVarint() * GRID, s: readVarint() * GRID };
+    if (flags & 16) {
+      const count = first >= 64 ? readVarint() : 1;
+      for (let k = 0; k < count; k++) card.stickers.push({ i: bytes[pos++], x: readVarint() * GRID, y: readVarint() * GRID, s: readVarint() * GRID });
+    }
     return card;
   }
 
@@ -678,7 +690,7 @@ function unpackCard(bytes) {
     card.from = readString();
     const ns = readVarint();
     for (let i = 0; i < ns; i++) card.signature.push(readPoints(1));
-    if (bytes[pos++] === 1) card.sticker = { i: readVarint(), x: readVarint(), y: readVarint(), s: readVarint() };
+    if (bytes[pos++] === 1) card.stickers.push({ i: readVarint(), x: readVarint(), y: readVarint(), s: readVarint() });
   }
   return card;
 }
@@ -697,7 +709,7 @@ const DICT = new TextEncoder().encode(
    url: 'https://marianamv.com/velitas-api/api.php'
    Si queda vacío, el enlace lleva todo el dibujo dentro (largo, pero funciona sin servidor). */
 const CLOUD = {
-  url: 'https://velitas.marivillabona.workers.dev'
+  url: ''
 };
 
 const cloudOn = () => !!CLOUD.url;
@@ -817,8 +829,8 @@ function checkIncomingSharedCard() {
         state.to = card.to;
         state.from = card.from;
         state.signature = card.signature;
-        state.sticker = card.sticker && stickerImgs[card.sticker.i] ? card.sticker : null;
-        state.stickerEdit = false;
+        state.stickers = card.stickers.filter(st => stickerImgs[st.i]).slice(0, MAX_STICKERS);
+        state.selected = -1;
         renderCandle(candleFinalCanvas);
         showSharedCard(card.text);
       } catch (err) {
@@ -857,21 +869,24 @@ function toggleTray(open) {
   trayEl.classList.toggle('hidden', !open);
   stickerBtn.classList.toggle('active', open);
   stickerBtn.setAttribute('aria-expanded', String(open));
-  if (state.sticker) { state.stickerEdit = open; renderCandle(candleCanvas); }
+  if (!open && state.selected !== -1) { state.selected = -1; renderCandle(candleCanvas); }
+  updateTrayUI();
 }
 
 function updateTrayUI() {
-  document.querySelectorAll('.sticker-opt').forEach((b, i) => b.classList.toggle('active', !!state.sticker && state.sticker.i === i));
-  document.getElementById('sticker-controls').classList.toggle('hidden', !state.sticker);
+  const sel = state.selected !== -1;
+  document.getElementById('sticker-controls').classList.toggle('hidden', !sel);
   const title = document.querySelector('.tray-title');
-  title.textContent = 'Elige un sticker';
-  title.classList.toggle('hidden', !!state.sticker);
+  title.textContent = state.stickers.length ? 'Toca un sticker de la vela para editarlo, o agrega otro' : 'Elige un sticker';
+  title.classList.toggle('hidden', sel);
 }
 
+// Agrega un sticker nuevo (se pueden poner varios)
 function chooseSticker(i) {
-  const prev = state.sticker;
-  state.sticker = { i, x: prev ? prev.x : 120, y: prev ? prev.y : 290, s: prev ? prev.s : 80 };
-  state.stickerEdit = true;
+  if (state.stickers.length >= MAX_STICKERS) { showToast('Máximo ' + MAX_STICKERS + ' stickers'); return; }
+  const n = state.stickers.length;
+  state.stickers.push({ i, x: 120 + ((n % 3) - 1) * 18, y: 290 - (n % 4) * 26, s: 80 });
+  state.selected = state.stickers.length - 1;
   updateTrayUI();
   renderCandle(candleCanvas);
 }
@@ -890,16 +905,18 @@ function initStickers() {
   });
   stickerBtn.addEventListener('click', () => toggleTray(trayEl.classList.contains('hidden')));
   const resize = (f) => {
-    if (!state.sticker) return;
-    state.sticker.s = Math.max(36, Math.min(170, Math.round(state.sticker.s * f)));
-    state.stickerEdit = true;
+    const st = state.stickers[state.selected];
+    if (!st) return;
+    st.s = Math.max(36, Math.min(170, Math.round(st.s * f)));
     renderCandle(candleCanvas);
   };
   document.getElementById('sticker-smaller').addEventListener('click', () => resize(0.85));
   document.getElementById('sticker-bigger').addEventListener('click', () => resize(1.18));
-  document.getElementById('sticker-ok').addEventListener('click', () => toggleTray(false)); // ✓ deja el sticker fijo
+  document.getElementById('sticker-ok').addEventListener('click', () => toggleTray(false)); // ✓ cierra el menú y deja los stickers fijos
   document.getElementById('sticker-remove').addEventListener('click', () => {
-    state.sticker = null; state.stickerEdit = false;
+    if (state.selected === -1) return;
+    state.stickers.splice(state.selected, 1);
+    state.selected = -1;
     updateTrayUI(); renderCandle(candleCanvas);
   });
   updateTrayUI();
@@ -1098,7 +1115,7 @@ function resetApp() {
   paintCtx.clearRect(0, 0, LOGICAL_W, LOGICAL_H);
   state.strokes = [];
   state.to = ''; state.from = ''; state.signature = [];
-  state.sticker = null; state.stickerEdit = false;
+  state.stickers = []; state.selected = -1;
   document.getElementById('to-input').value = '';
   document.getElementById('from-input').value = '';
   drawSignature(sigCanvas, [], '#3B332E', 2.8);
