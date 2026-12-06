@@ -452,18 +452,19 @@ button, textarea, input { font-family: var(--font-hand); }
 /* Pantalla 5: sobre cerrado + vela decorada */
 .final-composition {
   position: relative;
-  width: 280px;
+  width: min(330px, 100%);
   height: 345px;
   display: flex;
-  justify-content: center;
+  justify-content: space-between; /* vela a la izquierda, sobre a la derecha: no se tapan */
   align-items: flex-end;
+  gap: 6px;
 }
 
 .final-candle {
   position: relative;
   width: 155px;
   height: 335px;
-  transform: translateX(-26px);
+  flex: none;
 }
 
 #candle-final-canvas {
@@ -472,10 +473,11 @@ button, textarea, input { font-family: var(--font-hand); }
 }
 
 .envelope-btn {
-  position: absolute;
-  right: 4px;
-  bottom: 8px;
-  width: 175px;
+  position: relative;
+  flex: none;
+  margin-bottom: 8px;
+  margin-right: 450px; /* más grande = el sobre se acerca más a la vela */
+  width: 160px;
   background: transparent;
   border: none;
   cursor: pointer;
@@ -484,25 +486,6 @@ button, textarea, input { font-family: var(--font-hand); }
 }
 .envelope-btn:hover { transform: translateY(-4px) rotate(-1.5deg); }
 .envelope-btn img { filter: drop-shadow(0 6px 12px rgba(0, 0, 0, 0.14)); }
-
-.folk-seal {
-  position: absolute;
-  top: 46%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-  width: 30px;
-  height: 30px;
-  border-radius: 50%;
-  background: var(--col-pink);
-  color: var(--col-yellow);
-  border: 2px solid var(--col-blue);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 1rem;
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.18);
-  pointer-events: none;
-}
 
 .share-controls {
   display: flex;
@@ -516,11 +499,6 @@ button, textarea, input { font-family: var(--font-hand); }
   border: none;
   cursor: pointer;
   width: 145px;
-  margin-top: 0.5rem; margin-bottom: 0.5rem;
-}
-
-#btn-share{
-    margin-top: 1rem;
 }
 
 .toast {
@@ -803,3 +781,7 @@ button, textarea, input { font-family: var(--font-hand); }
 .tray-ok { background: #2FA866; border-color: #2FA866; color: #fff; padding: 0 16px; display: flex; align-items: center; justify-content: center; }
 .tray-ok svg { width: 22px; height: 22px; }
 .tray-ok:active { transform: scale(0.94); }
+
+@media (max-width: 345px) {
+  .envelope-btn { width: 120px; }
+}
